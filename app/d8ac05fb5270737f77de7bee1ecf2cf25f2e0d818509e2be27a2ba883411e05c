@@ -1,0 +1,135 @@
+// The game runs here as always, but the app draws it. Every frame the app sends where head and hands are; this answers with what changed.
+(() => {
+const T = THREE, Real = T.WebGLRenderer, q = new URLSearchParams(location.search);
+let early = [], sock = null, out = [], size = 0, frameNr = 0, loop = null, target = null, real = null, session = null;
+const put = (op, ...parts) => {                    // one command: [what, length in bytes, data]; everything is a multiple of 4 bytes
+  let n = 0; const list = parts.map(p => { const b = p instanceof ArrayBuffer ? new Uint8Array(p) : new Uint8Array(p.buffer, p.byteOffset, p.byteLength), pad = (4-b.length%4)%4; n += b.length+pad; return [b, pad]; });
+  if(size && size+n > 6e6) flush(); out.push([new Uint8Array(Uint32Array.of(op, n).buffer), 0], ...list); size += n+8; };
+const flush = () => { if(!size) return; const all = new Uint8Array(size); let at = 0; for(const [b, pad] of out){ all.set(b, at); at += b.length+pad; } out = []; size = 0; if(sock?.readyState === 1) sock.send(all); else early.push(all); };      // nothing gets lost before the app is listening
+const I = (...v) => Int32Array.from(v), text = s => new TextEncoder().encode(s), textCmd = (op, s) => { const b = text(s); put(op, I(b.length), b); };
+const GEO = 1, TEX = 2, MAT = 3, NEW = 4, MOVE = 5, SHOW = 6, HIDE = 7, MANY = 8, DEL = 9, WORLD = 10, END = 11, BUZZ = 12, SAVE = 13, LOG = 14, READY = 15, PHOTO = 16, EYE_CAM = 17;
+const say = s => { textCmd(LOG, String(s).slice(0, 600)); }; window.appLog = say;
+addEventListener('error', e => say('error: ' + e.message + ' line ' + e.lineno)); addEventListener('unhandledrejection', e => say('error: ' + (e.reason?.message || e.reason)));
+let ids = 1;
+// the app reads every picture back, so keep them where reading is quick
+{ const get = HTMLCanvasElement.prototype.getContext; HTMLCanvasElement.prototype.getContext = function(kind, o){ return get.call(this, kind, kind === '2d' ? {willReadFrequently:true, ...o} : o); }; }
+let dots = 0; const DOTS = 4e5;                     // how much of the changed pictures goes over in one frame; the rest follows in the next ones
+
+// ---- pictures
+const pics = new Map(), seenTex = new WeakMap(), board = document.createElement('canvas'), pen = board.getContext('2d', {willReadFrequently:true});
+function pixels(img, w, h){ if(img instanceof HTMLCanvasElement && img.getContext('2d') && w === img.width && h === img.height && w*h < 3e5) return img.getContext('2d').getImageData(0,0,w,h).data; board.width = w; board.height = h; pen.drawImage(img, 0, 0, w, h); return pen.getImageData(0,0,w,h).data; }
+function texture(t){
+  if(!t || !t.image) return 0; const img = t.image;
+  if(t.isRenderTargetTexture) return pics.get(t)?.id || 0;
+  if(img instanceof HTMLImageElement && !(img.complete && img.naturalWidth)) return 0; if(!img.width || !img.height) return 0;
+  let p = pics.get(img); const known = seenTex.get(t); if(p && (known === undefined || known === t.version)){ if(known === undefined) seenTex.set(t, t.version); return p.id; }
+  if(p){ if(dots > DOTS) return p.id; dots += img.width*img.height; } else pics.set(img, p = {id:ids++}); seenTex.set(t, t.version); const k = Math.min(1, 2048/Math.max(img.width, img.height)), w = Math.max(1, Math.round(img.width*k)), h = Math.max(1, Math.round(img.height*k));
+  put(TEX, I(p.id, w, h), pixels(img, w, h)); return p.id;
+}
+
+// ---- shapes
+const shapes = new Map(); let shapeOf = new WeakMap();
+function stamp(g){ let v = g.index ? g.index.version : 0; for(const k in g.attributes) v += g.attributes[k].version*7; return v + g.drawRange.start*.001 + (isFinite(g.drawRange.count) ? g.drawRange.count*13.7 : 0); }
+function shape(o, flat){
+  const g = o.geometry; let pair = shapeOf.get(g); if(!pair){ shapeOf.set(g, pair = {}); g.addEventListener('dispose', () => { const p = shapeOf.get(g); shapeOf.delete(g); if(p) for(const s of Object.values(p)) put(DEL, I(1, s.id)); }); }
+  const key = flat ? 'flat' : 'plain', v = stamp(g), was = pair[key]; if(was && was.v === v) return was.id; const s = pair[key] = {id:was ? was.id : ids++, v};
+  const A = g.attributes, pos = A.position; if(!pos) return s.id; const from = Math.max(0, g.drawRange.start), all = g.index ? g.index.count : pos.count, to = Math.min(all, from+g.drawRange.count), kind = o.isPoints ? 1 : o.isLine ? 2 : 0;
+  const groups = Array.isArray(o.material) && g.groups.length ? g.groups : [{start:0, count:Infinity, materialIndex:0}], parts = [];
+  const f = (a, n) => a.array instanceof Float32Array && !a.normalized && a.itemSize === n && !a.isInterleavedBufferAttribute ? a.array.subarray(0, a.count*n) : Float32Array.from({length:a.count*n}, (_, i) => [a.getX, a.getY, a.getZ][i%n].call(a, i/n|0));
+  for(const r of groups){ const a = Math.max(from, r.start), b = Math.min(to, r.start+r.count), n = Math.max(0, b-a), idx = new Int32Array(n);
+    for(let i=0;i<n;i++) idx[i] = g.index ? g.index.getX(a+i) : a+i; if(!kind) for(let i=0;i+2<n;i+=3){ const x = idx[i+1]; idx[i+1] = idx[i+2]; idx[i+2] = x; } parts.push(idx); }      // the app wants the corners the other way round
+  let P = f(pos, 3), N = A.normal ? f(A.normal, 3) : null, U = A.uv ? f(A.uv, 2) : null, C = A.color ? f(A.color, 3) : null;
+  if(flat && !kind){                                 // every triangle gets its own corners and one straight normal
+    const total = parts.reduce((n, p) => n+p.length, 0), p2 = new Float32Array(total*3), n2 = new Float32Array(total*3), u2 = U && new Float32Array(total*2), c2 = C && new Float32Array(total*3); let k = 0;
+    for(const p of parts) for(let i=0;i+2<p.length;i+=3){ const x = p[i]*3, y = p[i+1]*3, z = p[i+2]*3, ax = P[z]-P[x], ay = P[z+1]-P[x+1], az = P[z+2]-P[x+2], bx = P[y]-P[x], by = P[y+1]-P[x+1], bz = P[y+2]-P[x+2]; let nx = ay*bz-az*by, ny = az*bx-ax*bz, nz = ax*by-ay*bx; const l = Math.hypot(nx,ny,nz) || 1;
+      for(let j=0;j<3;j++,k++){ const e = p[i+j]; p2.set([P[e*3],P[e*3+1],P[e*3+2]], k*3); n2.set([nx/l,ny/l,nz/l], k*3); if(u2) u2.set([U[e*2],U[e*2+1]], k*2); if(c2) c2.set([C[e*3],C[e*3+1],C[e*3+2]], k*3); p[i+j] = k; } }
+    P = p2; N = n2; U = u2; C = c2; }
+  if(C){ const c4 = new Float32Array(C.length/3*4); for(let i=0;i<C.length/3;i++){ c4[i*4] = C[i*3]; c4[i*4+1] = C[i*3+1]; c4[i*4+2] = C[i*3+2]; c4[i*4+3] = 1; } C = c4; }
+  put(GEO, I(s.id, kind, P.length/3, !!N|!!U<<1|!!C<<2, parts.length, ...parts.map(p => p.length)), P, N || I(), U || I(), C || I(), ...parts); return s.id;
+}
+
+// ---- looks
+const looks = new Map(); let mouths = new WeakMap(); const buf = new Float32Array(36);
+function look(m, o){
+  const code = m.onBeforeCompile === T.Material.prototype.onBeforeCompile ? '' : m.__code ||= String(m.onBeforeCompile);
+  const kind = m.isMeshLambertMaterial ? 1 : m.isMeshMatcapMaterial ? 2 : m.isPointsMaterial ? 3 : m.isSpriteMaterial ? 4 : code.includes('normal*.0072') ? 5 : code.includes('uMouth') ? 6 : 0;
+  if(kind === 6 && !mouths.has(m)){ const sh = {uniforms:{}, vertexShader:'', fragmentShader:''}; m.onBeforeCompile(sh); mouths.set(m, sh.uniforms.uMouth); }
+  const map = m.map || m.matcap, c = m.color, e = m.emissive, b = buf; b.fill(0);
+  b[0] = kind; b[1] = m.side; b[2] = m.transparent ? m.blending === T.AdditiveBlending ? 2 : 1 : 0; b[3] = m.depthTest; b[4] = m.depthWrite; b[5] = m.fog !== false; b[6] = m.vertexColors; b[7] = texture(m.map); b[8] = texture(m.emissiveMap); b[9] = texture(m.matcap);
+  if(c){ b[10] = c.r; b[11] = c.g; b[12] = c.b; } b[13] = m.opacity; if(e){ const k = m.emissiveIntensity ?? 1; b[14] = e.r*k; b[15] = e.g*k; b[16] = e.b*k; }
+  if(m.map){ if(m.map.matrixAutoUpdate) m.map.updateMatrix(); const u = m.map.matrix.elements; b[17] = u[0]; b[18] = u[1]; b[19] = u[3]; b[20] = u[4]; b[21] = u[6]; b[22] = u[7]; b[23] = m.map.flipY; b[24] = m.map.wrapS !== T.ClampToEdgeWrapping; } else { b[17] = b[20] = b[23] = 1; }
+  b[25] = o.renderOrder; b[26] = m.alphaTest; b[27] = m.size || 0; b[28] = m.sizeAttenuation !== false; b[29] = kind === 6 ? mouths.get(m)?.value || 0 : 0;
+  let L = looks.get(m); if(!L){ looks.set(m, L = {id:ids++, was:null}); m.addEventListener('dispose', () => { looks.delete(m); put(DEL, I(3, L.id)); }); }
+  if(L.was){ let same = true; for(let i=0;i<30;i++) if(L.was[i] !== b[i]){ same = false; break; } if(same) return L.id; } L.was = b.slice(); put(MAT, I(L.id), L.was); return L.id;
+}
+
+// ---- things
+const things = new Map(); let turn = 0, moved = [], places = [], shown = [];
+function visit(o, layer){
+  if(o.userData.mine) layer = 4;                       // only your own eyes see this
+  if(!o.visible) return; if((o.isMesh || o.isPoints || o.isLine || o.isSprite) && !o.isReflector && o.geometry?.attributes.position) one(o, layer); else if(o.isReflector || o.type === 'Reflector') glass = 1;
+  for(const c of o.children) visit(c, layer);
+}
+let glass = 0; const quad = new T.PlaneGeometry(1,1);
+function one(o, layer){
+  const mats = Array.isArray(o.material) ? o.material : [o.material]; if(mats.length === 1 && mats[0].visible === false) return; let t = things.get(o); if(!t) things.set(o, t = {id:ids++, geo:0, mats:'', at:new Float32Array(12).fill(NaN), on:false, seen:0, many:-1});
+  const flat = !!mats[0].flatShading, geo = o.isSprite ? shape({geometry:quad, material:mats[0]}, false) : shape(o, flat), use = Array.isArray(o.material) && o.geometry.groups.length ? o.geometry.groups.map(g => mats[g.materialIndex] || mats[0]) : mats, m = use.map(m => m.visible === false ? 0 : look(m, o)), key = m.join() + '|' + layer;
+  if(o.isInstancedMesh){ const v = o.instanceMatrix.version + (o.instanceColor?.version || 0)*1e4; if(t.many !== v){ t.many = v; const n = o.count, M = o.instanceMatrix.array, C = o.instanceColor?.array, d = new Float32Array(n*16); for(let i=0;i<n;i++){ const a = i*16; d.set([M[a],M[a+4],M[a+8],M[a+12], M[a+1],M[a+5],M[a+9],M[a+13], M[a+2],M[a+6],M[a+10],M[a+14], C ? C[i*3] : 1, C ? C[i*3+1] : 1, C ? C[i*3+2] : 1, 1], a); } put(MANY, I(t.id, n, geo), d); } }
+  if(t.geo !== geo || t.mats !== key){ t.geo = geo; t.mats = key; put(NEW, I(t.id, geo, layer, o.isInstancedMesh ? 1 : 0, m.length, ...m)); }
+  const e = o.matrixWorld.elements, a = t.at; if(a[0] !== Math.fround(e[0]) || a[1] !== Math.fround(e[1]) || a[2] !== Math.fround(e[2]) || a[3] !== Math.fround(e[4]) || a[4] !== Math.fround(e[5]) || a[5] !== Math.fround(e[6]) || a[6] !== Math.fround(e[8]) || a[7] !== Math.fround(e[9]) || a[8] !== Math.fround(e[10]) || a[9] !== Math.fround(e[12]) || a[10] !== Math.fround(e[13]) || a[11] !== Math.fround(e[14])){
+    a[0] = e[0]; a[1] = e[1]; a[2] = e[2]; a[3] = e[4]; a[4] = e[5]; a[5] = e[6]; a[6] = e[8]; a[7] = e[9]; a[8] = e[10]; a[9] = e[12]; a[10] = e[13]; a[11] = e[14]; moved.push(t.id); places.push(a); }
+  t.seen = turn; if(!t.on){ t.on = true; shown.push(t.id); }
+}
+let lastWorld = '', sweep = 0;
+function draw(root, cam){
+  root.updateMatrixWorld(); if(cam.parent === null) cam.updateMatrixWorld(); turn++; moved = []; places = []; shown = []; glass = 0; visit(root, 1);
+  if(root === scene && session) for(const o of [headModel, nameTag, neck]){ o.visible = true; o.updateMatrixWorld(true); visit(o, 2); o.visible = false; }
+  const gone = []; for(const [o, t] of things) if(t.on && t.seen !== turn){ t.on = false; gone.push(t.id); }
+  if(moved.length){ const f = new Float32Array(moved.length*12); places.forEach((p, i) => f.set(p, i*12)); put(MOVE, I(moved.length, ...moved), f); } if(gone.length) put(HIDE, I(gone.length, ...gone)); if(shown.length) put(SHOW, I(shown.length, ...shown));
+  if(++sweep > 600){ sweep = 0; for(const [o, t] of things) if(!t.on){ let p = o; while(p.parent) p = p.parent; if(!p.isScene){ things.delete(o); put(DEL, I(2, t.id)); } } }      // forget what was thrown away
+  // light, fog, sky and where you stand
+  const w = [], col = (c, k = 1) => w.push(c.r*k, c.g*k, c.b*k), black = {r:0,g:0,b:0}; let hemi = null, sunny = null, spot = null; (function find(o){ if(!o.visible) return; if(o.isHemisphereLight) hemi = o; else if(o.isDirectionalLight) sunny = o; else if(o.isSpotLight) spot = o; o.children.forEach(find); })(root);
+  hemi ? col(hemi.color, hemi.intensity) : col(black); hemi ? col(hemi.groundColor, hemi.intensity) : col(black); sunny ? col(sunny.color, sunny.intensity) : col(black); const v = new T.Vector3(), v2 = new T.Vector3();
+  if(sunny) v.setFromMatrixPosition(sunny.matrixWorld).sub(v2.setFromMatrixPosition(sunny.target.matrixWorld)).normalize(); w.push(...v.toArray()); root.background?.isColor ? col(root.background) : col(black); root.fog ? col(root.fog.color) : col(black); w.push(root.fog?.density || 0);
+  const lit = spot && spot.intensity > 0; lit ? col(spot.color, spot.intensity) : col(black); if(lit){ v.setFromMatrixPosition(spot.matrixWorld); v2.setFromMatrixPosition(spot.target.matrixWorld); w.push(...v.toArray(), ...v2.sub(v).normalize().toArray(), Math.cos(spot.angle), Math.cos(spot.angle*(1-spot.penumbra)), spot.distance, spot.decay); } else w.push(0,0,0,0,0,-1,1,1,1,1);
+  w.push(NIGHT.uAmb.value, NIGHT.uLamp.value, ...NIGHT.uLampAt.value.toArray(), ...NIGHT.uLampDir.value.toArray(), glass); const e = eye.matrixWorld.elements; w.push(e[0],e[1],e[2],e[4],e[5],e[6],e[8],e[9],e[10],e[12],e[13],e[14], root === scene ? Math.round(NIGHT.uGog.value*50)/50 : 0); if(root === scene && cave && place === 'island') w.push(cave.x, cave.floor, cave.z, cave.long, cave.out[0], cave.out[1], cave.wi, ...cave.gems.flatMap((g, i) => i%2 ? [g] : g.toArray())); else w.push(...Array(23).fill(0)); const key = w.join(); if(key !== lastWorld){ lastWorld = key; put(WORLD, Float32Array.from(w)); }
+}
+window.appEye = (to, cam, on) => {                      // the drone's camera: a second camera of the app draws into this picture
+  let p = pics.get(to.texture); if(!p){ pics.set(to.texture, p = {id:ids++}); to.texture.flipY = true; } const e = cam.matrixWorld.elements; put(EYE_CAM, I(p.id, to.width, to.height, on ? 1 : 0), Float32Array.of(cam.fov, cam.near, cam.far, e[0],e[1],e[2],e[4],e[5],e[6],e[8],e[9],e[10],e[12],e[13],e[14]));
+};
+function photo(root, cam){                            // the picture of the mountain: the app shows it to its own camera and keeps what that sees
+  let p = pics.get(target.texture); if(!p) pics.set(target.texture, p = {id:ids++}); target.texture.flipY = true; const mir = mirror.visible; mirror.visible = false; draw(root, cam); mirror.visible = mir;
+  const e = cam.matrixWorld.elements; put(PHOTO, I(p.id, target.width, target.height), Float32Array.of(cam.fov, e[0],e[1],e[2],e[4],e[5],e[6],e[8],e[9],e[10],e[12],e[13],e[14])); flush();
+}
+
+// ---- what the game thinks is its renderer and headset
+const grips = [0,1].map(() => { const g = new T.Group(); g.visible = false; return g; }), wands = [0,1].map(() => new T.Group()), sources = ['left','right'].map((handedness, i) => ({handedness, gamepad:{buttons:Array.from({length:13}, () => ({pressed:false, touched:false, value:0})), axes:[0,0,0,0], hapticActuators:[{pulse:(k, ms) => put(BUZZ, Float32Array.of(i, k, ms/1000))}]}}));
+class Session extends EventTarget { inputSources = sources; async requestReferenceSpace(){ return {}; } async end(){ if(session !== this) return; session = null; xr.isPresenting = false; xr.dispatchEvent({type:'sessionend'}); this.dispatchEvent(new Event('end')); setTimeout(() => go.onclick(), 1500); } }
+const xr = Object.assign(new T.EventDispatcher(), {enabled:true, isPresenting:false, getSession:() => session, getControllerGrip:i => grips[i], getController:i => wands[i], setReferenceSpaceType(){}, async setSession(s){ session = s; xr.isPresenting = true; wands.forEach((w, i) => w.dispatchEvent({type:'connected', data:sources[i]})); xr.dispatchEvent({type:'sessionstart'}); }});
+T.WebGLRenderer = function(){
+  const canvas = document.createElement('canvas');
+  return {domElement:canvas, get real(){ return real ||= new Real({antialias:true, preserveDrawingBuffer:true}); }, xr,      // only tests ask for the real one
+    capabilities:{getMaxAnisotropy:() => 4, isWebGL2:true}, shadowMap:{}, info:{render:{}}, setSize(){}, setPixelRatio(){}, clear(){}, compile(){}, getContext:() => ({makeXRCompatible:async () => {}}), getRenderTarget:() => target, setRenderTarget(t){ target = t; }, getSize:v => v.set(900,900),
+    initTexture:t => texture(t), setAnimationLoop(f){ loop = f; }, render(root, cam){ if(target) photo(root, cam); else draw(root, cam); }};
+};
+Object.defineProperty(navigator, 'xr', {configurable:true, value:{isSessionSupported:async () => true, requestSession:async () => new Session()}});
+
+// ---- saving: the app keeps a copy of your coins and things
+if(window.SAVED) for(const k in SAVED) localStorage.setItem(k, SAVED[k]); const keep = Storage.prototype.setItem; let kept = ''; Storage.prototype.setItem = function(k, v){ keep.call(this, k, v); };
+const saveNow = () => { const s = JSON.stringify(Object.fromEntries(Object.entries(localStorage))); if(s !== kept){ kept = s; textCmd(SAVE, s); } };
+
+// ---- talking with the app
+let first = 0; const down = [0,1].map(() => [0,0]);
+function tick(f){ if(f.length < 3) return location.reload(); dots = 0;                                   // f: nr, head 7, then for each hand: there?, 7, trigger, squeeze, stick, a, b, menu, x, y
+  camera.position.set(f[1], f[2], f[3]); camera.quaternion.set(f[4], f[5], f[6], f[7]);
+  for(let i=0;i<2;i++){ const a = 8+i*16, g = grips[i], B = sources[i].gamepad.buttons; g.visible = f[a] > 0; if(g.visible){ g.position.set(f[a+1],f[a+2],f[a+3]); g.quaternion.set(f[a+4],f[a+5],f[a+6],f[a+7]); }
+    [0,1].forEach(k => { const v = f[a+8+k]; down[i][k] = v > (down[i][k] ? .3 : .5); B[k].value = v; B[k].pressed = !!down[i][k]; }); B[3].pressed = f[a+10] > 0; B[4].pressed = f[a+11] > 0; B[5].pressed = f[a+12] > 0; B[12].pressed = f[a+13] > 0; sources[i].gamepad.axes[2] = f[a+14]; sources[i].gamepad.axes[3] = f[a+15]; }
+  if(loop && f[0] >= 0) try{ loop(performance.now()); }catch(e){ if(!(first++%200)) say('error: ' + e.message + ' ' + String(e.stack).split('\n')[1]); }
+  if(!(++frameNr%72)) saveNow(); put(END, Float32Array.of(f[0])); flush();
+}
+window.appPause = p => { try{ if(audio) p ? audio.suspend() : audio.resume(); if(p) saveNow(), flush(); }catch(e){} };
+addEventListener('load', () => {
+  const start = () => { sock = new WebSocket('ws://127.0.0.1:' + q.get('ws') + '/' + q.get('key')); sock.binaryType = 'arraybuffer'; sock.onmessage = e => tick(new Float32Array(e.data)); sock.onopen = () => { early.forEach(b => sock.send(b)); early = []; textCmd(READY, navigator.userAgent); flush(); if(!session) go.onclick(); }; sock.onclose = () => { if(!frameNr) setTimeout(start, 500); }; };
+  fixMic = () => { micState = 'off'; askMic(); }; start();
+});
+})();

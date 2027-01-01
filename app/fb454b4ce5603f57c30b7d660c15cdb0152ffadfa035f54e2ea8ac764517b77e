@@ -1,0 +1,5 @@
+vec4 sk = t; if(my < lip || gap < 0.003) sk = t;
+	else if(my < lip+gap){ float deep = (my-lip)/gap, tongue = smoothstep(0.0, 0.18, deep-0.5-0.9*ma*ma); vec3 inside = mix(vec3(0.42,0.15,0.15), vec3(0.30,0.09,0.10), smoothstep(0.0, 0.6, deep));
+		inside = mix(inside, vec3(0.93,0.50,0.52), tongue); vec3 skin_at = texture(map, vec2(uv.x, lip)).rgb; sk = vec4(mix(skin_at, inside, smoothstep(0.0, 0.007, min(my-lip, lip+gap-my))), 1.0); }
+	else sk = texture(map, vec2(uv.x, lip+(my-lip-gap)*(1.0-lip)/(1.0-lip-gap)));
+	t = sk;
